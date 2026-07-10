@@ -35,7 +35,15 @@ jobs:
           python -m pip install build
           python -m build --wheel
 
+      - name: Upload wheel as build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-webui-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
       - name: Upload wheel to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.whl
