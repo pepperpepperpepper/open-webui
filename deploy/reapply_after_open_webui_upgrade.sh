@@ -29,14 +29,14 @@ esac
 /var/www/open-webui/.venv/bin/python /var/www/open-webui/deploy/ensure_openai_provider_prefixes.py
 /var/www/open-webui/.venv/bin/python /var/www/open-webui/deploy/ensure_default_models.py \
   --force \
-  --default-model "cerebras.zai-glm-4.7" \
-  --pinned-models "cerebras.zai-glm-4.7" \
-  --task-model-external "cerebras.zai-glm-4.7"
+  --default-model "cerebras.gpt-oss-120b" \
+  --pinned-models "cerebras.gpt-oss-120b" \
+  --task-model-external "cerebras.gpt-oss-120b"
 
 /var/www/open-webui/.venv/bin/python /var/www/open-webui/deploy/ensure_user_default_models.py \
   --force \
   --email "peppersclothescult@gmail.com" \
-  --models "cerebras.zai-glm-4.7" \
-  --pinned-models "cerebras.zai-glm-4.7"
+  --models "cerebras.gpt-oss-120b" \
+  --pinned-models "cerebras.gpt-oss-120b"
 
 sudo s6-svc -r /service/open-webui
