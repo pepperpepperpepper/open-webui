@@ -181,7 +181,7 @@ cd /var/www/open-webui
 Notes:
 
 - Frontend assets may be cached by your browser; if you don’t see the change, do a hard refresh (`Ctrl+Shift+R`).
-- If you are running a `+pepper.*` fork wheel, `reapply_after_open_webui_upgrade.sh` will **skip** local patching (patches are baked into the wheel).
+- If you are running a `+pepper.*` fork wheel, `reapply_after_open_webui_upgrade.sh` skips **most** local patching (the `audio-cartesia` and `openai-provider-timing` patches are baked into the wheel), but it always re-applies the **OAuth app-redirect** patch. The fork wheels ship a pristine `utils/oauth.py`, so without that step a reinstall silently reverts native app login (`?app=1` voice, `?app=chat`). It runs with `--fail-on-unpatched`, so upstream anchor drift aborts the upgrade loudly instead of leaving app login quietly broken; `upgrade_open_webui.sh` still restores every service that was running before it aborts.
 
 ### Fork wheel upgrades (recommended; no frontend build on this server)
 

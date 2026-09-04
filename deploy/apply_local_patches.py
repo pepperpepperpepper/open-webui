@@ -13,6 +13,48 @@ CHAT_CONTROLS_SOURCE_SUFFIX = "src/lib/components/chat/ChatControls.svelte"
 CARTESIA_HOST_SNIPPET = "cartesia.ai"
 PROVIDER_TIMING_MARKER = "OWUI_LOCAL_PATCH_PROVIDER_TIMING"
 
+# Selectable patch names for --only.
+PATCH_AUDIO_CARTESIA = "audio-cartesia"
+PATCH_OPENAI_PROVIDER_TIMING = "openai-provider-timing"
+PATCH_OAUTH_APP_REDIRECT = "oauth-app-redirect"
+PATCH_CALL_OVERLAY = "call-overlay"
+PATCH_CHAT_CONTROLS = "chat-controls"
+
+ALL_PATCHES = (
+	PATCH_AUDIO_CARTESIA,
+	PATCH_OPENAI_PROVIDER_TIMING,
+	PATCH_OAUTH_APP_REDIRECT,
+	PATCH_CALL_OVERLAY,
+	PATCH_CHAT_CONTROLS,
+)
+
+# Patches that rewrite built frontend JS chunks; selecting none of these lets us
+# skip the (slow) sourcemap scan entirely.
+FRONTEND_PATCHES = frozenset({PATCH_CALL_OVERLAY, PATCH_CHAT_CONTROLS})
+
+# Patches the +pepper fork wheel does NOT bake in, so they must be re-applied
+# after every install/upgrade even when the wheel is a fork build. Verified
+# 2026-09-04: open_webui-0.11.0+pepper.1 ships a pristine utils/oauth.py while
+# routers/audio.py and routers/openai.py already carry their markers.
+NOT_BAKED_INTO_PEPPER_WHEEL = frozenset({PATCH_OAUTH_APP_REDIRECT})
+
+
+def _is_unpatched_failure(message: str) -> bool:
+	"""True when a patch result message means the patch is NOT in place.
+
+	Success states are whitelisted ("patched", "would patch" for --dry-run,
+	"already"/"already patched"); anything else -- "unpatched (anchor not
+	found...)", "no change", "... NOT patched" -- means anchors drifted and the
+	deployed file is missing the patch.
+	"""
+
+	text = message.strip().lower()
+	return not (
+		text.startswith("patched")
+		or text.startswith("would patch")
+		or text.startswith("already")
+	)
+
 
 def _contains_bytes(path: Path, needle: bytes, *, chunk_size: int = 1024 * 1024) -> bool:
 	# Sourcemaps can start with a very large "mappings" string, so we can’t just read a prefix.
@@ -616,21 +658,44 @@ def _patch_router_openai_provider_timing(openai_py_path: Path, *, dry_run: bool)
 
 
 def _patch_oauth_app_redirect(oauth_py_path: Path, *, dry_run: bool) -> tuple[bool, str]:
-    """Native app (Oops WTF Voice) login: when /oauth/<provider>/login is started
-    with ?app=1, hand the OWUI token back to the app via the oopswtfvoice://auth
-    custom scheme instead of the web /auth page. Opt-in (web flow unchanged);
-    the redirect scheme is hardcoded (no open redirect)."""
+    """Native app login: when /oauth/<provider>/login is started with ?app=1
+    (Oops WTF Voice) or ?app=chat (chat wrapper), hand the OWUI token back to the
+    app's custom scheme (oopswtfvoice:// / oopswtfchat://) instead of the web
+    /auth page. Opt-in (web flow unchanged); the redirect schemes are hardcoded
+    (no open redirect). app=chat additionally requires a 43-char base64url
+    `state` CSRF nonce from the client: it is validated at login, kept in the
+    signed session, consumed once by the callback, and echoed back as &state=
+    on both the token and the error redirect. Any new login (web, voice, or
+    chat) first clears leftover app markers/state — last-started flow wins —
+    so an abandoned native flow cannot hijack a later web or cross-app
+    callback."""
     original = oauth_py_path.read_text(encoding="utf-8")
     if "OWUI_LOCAL_PATCH_OAUTH_APP_REDIRECT" in original:
         return (False, "already patched")
 
     login_anchor = "        return await client.authorize_redirect(request, redirect_uri, **kwargs)"
     login_replacement = (
-        "        # OWUI_LOCAL_PATCH_OAUTH_APP_REDIRECT: native app (Oops WTF Voice) login.\n"
+        "        # OWUI_LOCAL_PATCH_OAUTH_APP_REDIRECT: native app login.\n"
         "        # Remember an app-initiated login so the callback hands the token back to\n"
-        "        # the app's custom scheme instead of the web /auth page.\n"
+        "        # the app's custom scheme instead of the web /auth page. app=1 is the\n"
+        "        # voice app (oopswtfvoice://), app=chat is the chat wrapper (oopswtfchat://).\n"
+        "        # Every new login clears prior app markers first (last-started flow\n"
+        "        # wins), so an abandoned native flow cannot hijack a later callback.\n"
+        "        request.session.pop('owui_app_login', None)\n"
+        "        request.session.pop('owui_app_chat_login', None)\n"
+        "        request.session.pop('owui_app_chat_state', None)\n"
         "        if request.query_params.get('app') == '1':\n"
         "            request.session['owui_app_login'] = True\n"
+        "        if request.query_params.get('app') == 'chat':\n"
+        "            # owui-chat sends a one-time 43-char base64url CSRF state that the\n"
+        "            # callback must echo back; refuse the app flow without a valid one.\n"
+        "            chat_state = request.query_params.get('state') or ''\n"
+        "            if re.fullmatch(r'[A-Za-z0-9_-]{43}', chat_state) is None:\n"
+        "                return RedirectResponse(\n"
+        "                    url='oopswtfchat://auth?error=' + urllib.parse.quote_plus('invalid state')\n"
+        "                )\n"
+        "            request.session['owui_app_chat_login'] = True\n"
+        "            request.session['owui_app_chat_state'] = chat_state\n"
         "\n"
         "        return await client.authorize_redirect(request, redirect_uri, **kwargs)"
     )
@@ -648,16 +713,27 @@ def _patch_oauth_app_redirect(oauth_py_path: Path, *, dry_run: bool) -> tuple[bo
         "        redirect_url = f'{redirect_base_url}/auth'\n"
         "\n"
         "        # OWUI_LOCAL_PATCH_OAUTH_APP_REDIRECT: hand the token to the native app\n"
-        "        # (Oops WTF Voice) via its custom scheme when login was started with ?app=1.\n"
-        "        # Scheme is hardcoded (no open redirect); the web flow is unchanged otherwise.\n"
+        "        # via its custom scheme when login was started with ?app=1 (voice) or\n"
+        "        # ?app=chat (chat wrapper). Schemes are hardcoded (no open redirect);\n"
+        "        # the web flow is unchanged otherwise. The chat wrapper's CSRF state is\n"
+        "        # consumed here (one-time) and echoed back to the app as &state=.\n"
+        "        app_scheme = None\n"
+        "        state_suffix = ''\n"
         "        if request.session.pop('owui_app_login', False):\n"
+        "            app_scheme = 'oopswtfvoice'\n"
+        "        elif request.session.pop('owui_app_chat_login', False):\n"
+        "            app_scheme = 'oopswtfchat'\n"
+        "            chat_state = request.session.pop('owui_app_chat_state', '')\n"
+        "            if chat_state:\n"
+        "                state_suffix = '&state=' + urllib.parse.quote(chat_state, safe='')\n"
+        "        if app_scheme:\n"
         "            if error_message:\n"
         "                return RedirectResponse(\n"
-        "                    url='oopswtfvoice://auth?error=' + urllib.parse.quote_plus(error_message),\n"
+        "                    url=f'{app_scheme}://auth?error=' + urllib.parse.quote_plus(error_message) + state_suffix,\n"
         "                    headers=response.headers,\n"
         "                )\n"
         "            return RedirectResponse(\n"
-        "                url='oopswtfvoice://auth?token=' + urllib.parse.quote(jwt_token, safe=''),\n"
+        "                url=f'{app_scheme}://auth?token=' + urllib.parse.quote(jwt_token, safe='') + state_suffix,\n"
         "                headers=response.headers,\n"
         "            )\n"
         "\n"
@@ -692,48 +768,94 @@ def main(argv: list[str]) -> int:
 		default=50,
 		help="Timer delay used to replace requestAnimationFrame in CallOverlay (default: 50).",
 	)
+	parser.add_argument(
+		"--only",
+		action="append",
+		choices=sorted(ALL_PATCHES),
+		metavar="PATCH",
+		help=(
+			"Apply only the named patch (repeatable). Default: all. "
+			f"Choices: {', '.join(sorted(ALL_PATCHES))}. "
+			f"The {PATCH_OAUTH_APP_REDIRECT} patch is NOT baked into the +pepper fork "
+			"wheels, so deploy scripts must re-apply it even when the other patches "
+			"can be skipped."
+		),
+	)
+	parser.add_argument(
+		"--fail-on-unpatched",
+		action="store_true",
+		help=(
+			"Exit non-zero if a selected patch is missing from its target (anchor "
+			"drift, or the target file does not exist). Off by default so the "
+			"all-patches run stays best-effort; deploy scripts that depend on a "
+			"specific patch should turn it on."
+		),
+	)
 	args = parser.parse_args(argv)
 
+	selected = set(args.only) if args.only else set(ALL_PATCHES)
+	failures: list[str] = []
+
+	def record(patch_name: str, message: str) -> None:
+		if _is_unpatched_failure(message):
+			failures.append(f"{patch_name}: {message}")
+
 	package_dir = _find_open_webui_package_dir()
-	frontend_root = package_dir / "frontend"
-	if not frontend_root.exists():
-		raise FileNotFoundError(f"Open WebUI frontend dir not found at {frontend_root}")
-	call_overlay_js_chunks = _find_js_chunks_for_source(frontend_root, CALL_OVERLAY_SOURCE_SUFFIX)
-	chat_controls_js_chunks = _find_js_chunks_for_source(frontend_root, CHAT_CONTROLS_SOURCE_SUFFIX)
 
-	if not call_overlay_js_chunks:
-		print(
-			f"[warn] No chunk found for {CALL_OVERLAY_SOURCE_SUFFIX}. "
-			"Open WebUI may have changed its build output.",
-			file=sys.stderr,
-		)
-	if not chat_controls_js_chunks:
-		print(
-			f"[warn] No chunk found for {CHAT_CONTROLS_SOURCE_SUFFIX}. "
-			"Open WebUI may have changed its build output.",
-			file=sys.stderr,
-		)
+	call_overlay_js_chunks: list[Path] = []
+	chat_controls_js_chunks: list[Path] = []
+	if selected & FRONTEND_PATCHES:
+		frontend_root = package_dir / "frontend"
+		if not frontend_root.exists():
+			raise FileNotFoundError(f"Open WebUI frontend dir not found at {frontend_root}")
+		if PATCH_CALL_OVERLAY in selected:
+			call_overlay_js_chunks = _find_js_chunks_for_source(frontend_root, CALL_OVERLAY_SOURCE_SUFFIX)
+			if not call_overlay_js_chunks:
+				print(
+					f"[warn] No chunk found for {CALL_OVERLAY_SOURCE_SUFFIX}. "
+					"Open WebUI may have changed its build output.",
+					file=sys.stderr,
+				)
+				record(PATCH_CALL_OVERLAY, "unpatched (no matching chunk found)")
+		if PATCH_CHAT_CONTROLS in selected:
+			chat_controls_js_chunks = _find_js_chunks_for_source(frontend_root, CHAT_CONTROLS_SOURCE_SUFFIX)
+			if not chat_controls_js_chunks:
+				print(
+					f"[warn] No chunk found for {CHAT_CONTROLS_SOURCE_SUFFIX}. "
+					"Open WebUI may have changed its build output.",
+					file=sys.stderr,
+				)
+				record(PATCH_CHAT_CONTROLS, "unpatched (no matching chunk found)")
 
-	audio_py_path = package_dir / "routers" / "audio.py"
-	if not audio_py_path.exists():
-		print(f"[warn] Open WebUI audio router not found at {audio_py_path}", file=sys.stderr)
-	else:
-		applied, msg = _patch_router_audio_cartesia(audio_py_path, dry_run=args.dry_run)
-		print(f"{'DRY-RUN ' if args.dry_run else ''}[audio-cartesia] {audio_py_path}: {msg}")
+	if PATCH_AUDIO_CARTESIA in selected:
+		audio_py_path = package_dir / "routers" / "audio.py"
+		if not audio_py_path.exists():
+			print(f"[warn] Open WebUI audio router not found at {audio_py_path}", file=sys.stderr)
+			record(PATCH_AUDIO_CARTESIA, f"unpatched (target not found: {audio_py_path})")
+		else:
+			applied, msg = _patch_router_audio_cartesia(audio_py_path, dry_run=args.dry_run)
+			print(f"{'DRY-RUN ' if args.dry_run else ''}[{PATCH_AUDIO_CARTESIA}] {audio_py_path}: {msg}")
+			record(PATCH_AUDIO_CARTESIA, msg)
 
-	openai_py_path = package_dir / "routers" / "openai.py"
-	if not openai_py_path.exists():
-		print(f"[warn] Open WebUI openai router not found at {openai_py_path}", file=sys.stderr)
-	else:
-		applied, msg = _patch_router_openai_provider_timing(openai_py_path, dry_run=args.dry_run)
-		print(f"{'DRY-RUN ' if args.dry_run else ''}[openai-provider-timing] {openai_py_path}: {msg}")
+	if PATCH_OPENAI_PROVIDER_TIMING in selected:
+		openai_py_path = package_dir / "routers" / "openai.py"
+		if not openai_py_path.exists():
+			print(f"[warn] Open WebUI openai router not found at {openai_py_path}", file=sys.stderr)
+			record(PATCH_OPENAI_PROVIDER_TIMING, f"unpatched (target not found: {openai_py_path})")
+		else:
+			applied, msg = _patch_router_openai_provider_timing(openai_py_path, dry_run=args.dry_run)
+			print(f"{'DRY-RUN ' if args.dry_run else ''}[{PATCH_OPENAI_PROVIDER_TIMING}] {openai_py_path}: {msg}")
+			record(PATCH_OPENAI_PROVIDER_TIMING, msg)
 
-	oauth_py_path = package_dir / "utils" / "oauth.py"
-	if not oauth_py_path.exists():
-		print(f"[warn] Open WebUI oauth util not found at {oauth_py_path}", file=sys.stderr)
-	else:
-		applied, msg = _patch_oauth_app_redirect(oauth_py_path, dry_run=args.dry_run)
-		print(f"{'DRY-RUN ' if args.dry_run else ''}[oauth-app-redirect] {oauth_py_path}: {msg}")
+	if PATCH_OAUTH_APP_REDIRECT in selected:
+		oauth_py_path = package_dir / "utils" / "oauth.py"
+		if not oauth_py_path.exists():
+			print(f"[warn] Open WebUI oauth util not found at {oauth_py_path}", file=sys.stderr)
+			record(PATCH_OAUTH_APP_REDIRECT, f"unpatched (target not found: {oauth_py_path})")
+		else:
+			applied, msg = _patch_oauth_app_redirect(oauth_py_path, dry_run=args.dry_run)
+			print(f"{'DRY-RUN ' if args.dry_run else ''}[{PATCH_OAUTH_APP_REDIRECT}] {oauth_py_path}: {msg}")
+			record(PATCH_OAUTH_APP_REDIRECT, msg)
 
 	any_applied = False
 	for js_path in call_overlay_js_chunks:
@@ -741,12 +863,19 @@ def main(argv: list[str]) -> int:
 			js_path, dry_run=args.dry_run, delay_ms=args.call_overlay_delay_ms
 		)
 		any_applied = any_applied or applied
-		print(f"{'DRY-RUN ' if args.dry_run else ''}[call-overlay] {js_path}: {msg}")
+		print(f"{'DRY-RUN ' if args.dry_run else ''}[{PATCH_CALL_OVERLAY}] {js_path}: {msg}")
+		record(PATCH_CALL_OVERLAY, msg)
 
 	for js_path in chat_controls_js_chunks:
 		applied, msg = _patch_chat_controls_pane_resize_guard(js_path, dry_run=args.dry_run)
 		any_applied = any_applied or applied
-		print(f"{'DRY-RUN ' if args.dry_run else ''}[chat-controls] {js_path}: {msg}")
+		print(f"{'DRY-RUN ' if args.dry_run else ''}[{PATCH_CHAT_CONTROLS}] {js_path}: {msg}")
+		record(PATCH_CHAT_CONTROLS, msg)
+
+	if failures and args.fail_on_unpatched:
+		for failure in failures:
+			print(f"[error] patch not in place -- {failure}", file=sys.stderr)
+		return 1
 
 	return 0
 
